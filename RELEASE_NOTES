@@ -1,1 +1,1 @@
-Ferry now updates itself: it checks for new versions at launch and offers to install them. Get new versions from github.com/robbycorrs23/ferry/releases.
+Fixes dragging files between panes: dragging from a Mac pane to a server no longer fails with "isn't readable", and the Replace/Skip prompt no longer closes by itself after a drop.

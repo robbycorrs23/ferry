@@ -107,6 +107,199 @@ enum SelfTest {
         check(!seen.contains { $0.rejected }, "genuine ssh requests were not rejected")
     }
 
+    /// Stands in for the window server's half of a drag, so the real table and the real drop target can be tested.
+    @MainActor private final class FakeDrag: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+        let draggingLocation: NSPoint
+        let draggingDestinationWindow: NSWindow?
+        let draggingSource: Any?
+        init(_ pb: NSPasteboard, at p: NSPoint, in w: NSWindow, source: Any?) {
+            draggingPasteboard = pb; draggingLocation = p; draggingDestinationWindow = w; draggingSource = source
+        }
+        var draggingSourceOperationMask: NSDragOperation { [.copy, .generic] }
+        var draggedImageLocation: NSPoint { draggingLocation }
+        var draggedImage: NSImage? { nil }
+        let draggingSequenceNumber = Int.random(in: 1000...999_999)
+        var draggingFormation: NSDraggingFormation = .default
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        func resetSpringLoading() {}
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes: [AnyClass],
+                                    searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                    using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    }
+
+    private static func views<T: NSView>(_ type: T.Type, in v: NSView) -> [T] {
+        (v as? T).map { [$0] } ?? v.subviews.flatMap { views(type, in: $0) }
+    }
+
+    private static func views(under p: NSPoint, in v: NSView) -> [NSView] {
+        v.subviews.reversed().flatMap { views(under: p, in: $0) } + (v.convert(v.bounds, to: nil).contains(p) ? [v] : [])
+    }
+
+    /// The main window and its two file lists, left pane first.
+    private static func fileTables() -> (NSWindow, [NSTableView])? {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.frame.width > 400 && !$0.isSheet }),
+              let content = window.contentView else { print("  no window"); return nil }
+        let tables = views(NSTableView.self, in: content).filter { $0.numberOfColumns >= 4 }
+            .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+        guard tables.count == 2 else { print("  expected 2 file tables, found \(tables.count)"); return nil }
+        return (window, tables)
+    }
+
+    /// Drags `names` from one pane's table to the other pane. Returns false if the drop was refused.
+    private static func dragRows(_ names: [String], from src: PaneModel, to dst: PaneModel) -> Bool {
+        guard let (window, tables) = fileTables() else { return false }
+        let from = tables[src.side == .left ? 0 : 1], to = tables[dst.side == .left ? 0 : 1]
+        let rows = names.compactMap { n in src.displayed.firstIndex { $0.name == n } }
+        let writers = rows.compactMap { row -> NSPasteboardWriting? in
+            // SwiftUI's Table is an outline view underneath.
+            guard let o = from as? NSOutlineView, let item = o.item(atRow: row) else { return nil }
+            return o.dataSource?.outlineView?(o, pasteboardWriterForItem: item)
+        }
+        guard writers.count == names.count else { print("  table offered \(writers.count) drag items"); return false }
+        let pb = NSPasteboard(name: .init("ferry-selftest-drag"))
+        pb.clearContents()
+        pb.writeObjects(writers)
+        return drop(pb, on: to, in: window, source: from)
+    }
+
+    /// Drops a file the way Finder does: a plain file URL on the pasteboard.
+    private static func dragFromFinder(_ path: String, to dst: PaneModel) -> Bool {
+        guard let (window, tables) = fileTables() else { return false }
+        let pb = NSPasteboard(name: .init("ferry-selftest-drag"))
+        pb.clearContents()
+        pb.writeObjects([URL(fileURLWithPath: path) as NSURL])
+        return drop(pb, on: tables[dst.side == .left ? 0 : 1], in: window, source: nil)
+    }
+
+    private static func drop(_ pb: NSPasteboard, on to: NSTableView, in window: NSWindow, source: Any?) -> Bool {
+        guard let content = window.contentView else { return false }
+        let visible = to.enclosingScrollView ?? to
+        let r = visible.convert(visible.bounds, to: nil)
+        let info = FakeDrag(pb, at: NSPoint(x: r.midX, y: r.midY), in: window, source: source)
+        // Whichever view under the pointer takes drops for the pane, deepest first.
+        let targets = views(under: info.draggingLocation, in: content.superview ?? content).filter { !$0.registeredDraggedTypes.isEmpty }
+        for view in targets where view.draggingEntered(info) != [] {
+            _ = view.draggingUpdated(info)
+            guard view.prepareForDragOperation(info) else { return false }
+            let ok = view.performDragOperation(info)
+            view.concludeDragOperation(info)
+            return ok
+        }
+        print("  nothing accepted the drag")
+        return false
+    }
+
+    private static func testRowDrags(_ m: AppModel, local: String, remote: String, server a: Server) async {
+        print("8c. Dragging rows between panes")
+        defer {
+            for d in [local, remote] { for n in ["drag me.php", "drag2.txt", "drag3.txt", "drag dir"] { try? FileManager.default.removeItem(atPath: d + "/" + n) } }
+        }
+        for n in ["drag me.php", "drag2.txt"] { try? "row \(n)".write(toFile: local + "/" + n, atomically: true, encoding: .utf8) }
+        m.left.showLocal(path: local)
+        m.right.connect(a, path: remote)
+        _ = await wait { m.right.path == remote && !m.right.isConnecting && !m.right.isLoading }
+        m.left.reload()
+        _ = await wait { m.left.displayed.contains { $0.name == "drag2.txt" } }
+        try? await Task.sleep(nanoseconds: 500_000_000) // let the tables draw
+        m.toasts.removeAll()
+        check(dragRows(["drag me.php"], from: m.left, to: m.right), "the server pane accepts a dragged local row")
+        check(await wait(10) { (try? String(contentsOfFile: remote + "/drag me.php", encoding: .utf8)) == "row drag me.php" },
+              "a local row dragged to the server pane uploads (\(m.toasts.last?.message ?? "no toast"))")
+        check(await wait { m.right.items.contains { $0.name == "drag me.php" } }, "server pane shows the uploaded row")
+
+        // Folders, and a server row going the other way.
+        m.toasts.removeAll()
+        try? FileManager.default.createDirectory(atPath: local + "/drag dir", withIntermediateDirectories: true)
+        try? "inside".write(toFile: local + "/drag dir/in.txt", atomically: true, encoding: .utf8)
+        m.left.reload()
+        _ = await wait { m.left.displayed.contains { $0.name == "drag dir" } }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        _ = dragRows(["drag dir", "drag2.txt"], from: m.left, to: m.right)
+        check(await wait(10) { FileManager.default.fileExists(atPath: remote + "/drag dir/in.txt") && FileManager.default.fileExists(atPath: remote + "/drag2.txt") },
+              "a folder and a file dragged together both upload (\(m.toasts.last?.message ?? "no toast"))")
+        try? "from server".write(toFile: remote + "/drag3.txt", atomically: true, encoding: .utf8)
+        m.right.reload()
+        _ = await wait { m.right.displayed.contains { $0.name == "drag3.txt" } }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        _ = dragRows(["drag3.txt"], from: m.right, to: m.left)
+        check(await wait(10) { (try? String(contentsOfFile: local + "/drag3.txt", encoding: .utf8)) == "from server" },
+              "a server row dragged to the Mac pane downloads")
+
+        // The name-clash prompt, with the real alert.
+        let target = remote + "/drag me.php"
+        func content(_ p: String) -> String? { try? String(contentsOfFile: p, encoding: .utf8) }
+        m.conflictOverride = nil
+        defer { m.conflictOverride = .replace }
+
+        try? "v2".write(toFile: local + "/drag me.php", atomically: true, encoding: .utf8)
+        var alerts = answerAlerts(["Replace"])
+        check(dragFromFinder(local + "/drag me.php", to: m.right), "the server pane accepts a file from Finder")
+        check(await wait(10) { content(target) == "v2" }, "Replace at the prompt overwrites the server's file")
+        check(alerts.shown == 1, "asked once (\(alerts.shown))")
+        alerts.stop()
+
+        try? "v3".write(toFile: local + "/drag me.php", atomically: true, encoding: .utf8)
+        alerts = answerAlerts([nil, "Replace"])
+        _ = dragFromFinder(local + "/drag me.php", to: m.right)
+        check(await wait(10) { content(target) == "v3" }, "a prompt macOS closes by itself is asked again, not taken as Cancel")
+        check(alerts.shown == 2, "asked twice (\(alerts.shown))")
+        alerts.stop()
+
+        try? "v4".write(toFile: local + "/drag me.php", atomically: true, encoding: .utf8)
+        alerts = answerAlerts(["Cancel"])
+        _ = dragFromFinder(local + "/drag me.php", to: m.right)
+        _ = await wait(5) { alerts.shown > 0 }
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        check(content(target) == "v3" && alerts.shown == 1, "a real Cancel still cancels, and isn't asked again")
+        alerts.stop()
+
+        m.toasts.removeAll()
+        alerts = answerAlerts([nil])
+        _ = dragFromFinder(local + "/drag me.php", to: m.right)
+        check(await wait(10) { m.toasts.last?.message.contains("Nothing was copied") == true } && content(target) == "v3",
+              "if the prompt never stays open, nothing is overwritten and Ferry says so (\(m.toasts.last?.message ?? "no toast"))")
+        alerts.stop()
+
+        m.toasts.removeAll()
+        let blank = NSItemProvider()
+        blank.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in done(Data(), nil); return nil }
+        _ = m.handleDrop([blank], on: m.right)
+        check(await wait(5) { m.toasts.last?.message.contains("⇧⌘C") == true },
+              "a drop without a path explains what to do (\(m.toasts.last?.message ?? "no toast"))")
+    }
+
+    @MainActor private final class AlertAnswerer {
+        var shown = 0
+        var timer: Timer?
+        func stop() { timer?.invalidate() }
+    }
+
+    /// Answers each alert in turn by clicking the named button; nil closes it the way macOS does, with no button
+    /// clicked. The last answer repeats.
+    private static func answerAlerts(_ answers: [String?]) -> AlertAnswerer {
+        let a = AlertAnswerer()
+        var openedAt: Date?
+        let t = Timer(timeInterval: 0.02, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let w = NSApp.modalWindow, let v = w.contentView else { openedAt = nil; return }
+                guard let opened = openedAt else { openedAt = Date(); return }
+                let answer = answers[min(a.shown, answers.count - 1)]
+                // A person takes a moment; macOS doesn't.
+                if answer != nil && Date().timeIntervalSince(opened) < 0.5 { return }
+                a.shown += 1
+                openedAt = nil
+                if let answer { views(NSButton.self, in: v).first { $0.title == answer }?.performClick(nil) } else { NSApp.abortModal() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        a.timer = t
+        return a
+    }
+
     static func run() async -> Bool {
         let m = AppModel.shared
         let fm = FileManager.default
@@ -248,9 +441,9 @@ enum SelfTest {
 
         m.toasts.removeAll()
         let row = NSItemProvider()
-        let rowData = try! JSONEncoder().encode(RemoteDragPayload(server: a, items: [
+        let rowData = try! JSONEncoder().encode(RowDragPayload(server: a, items: [
             .init(path: remote + "/dropped.txt", name: "dropped.txt", isDirectory: false, size: 11, modified: nil)]))
-        row.registerDataRepresentation(forTypeIdentifier: UTType.ferryRemoteItems.identifier, visibility: .ownProcess) { done in
+        row.registerDataRepresentation(forTypeIdentifier: UTType.ferryRows.identifier, visibility: .ownProcess) { done in
             done(rowData, nil); return nil
         }
         _ = m.handleDrop([row], on: m.right)
@@ -266,6 +459,8 @@ enum SelfTest {
         let logged = flog.recentLines(400).joined(separator: "\n")
         check(logged.contains("[drop] Drop on right pane") && logged.contains("[drop] Ignored: items are already in"),
               "drops are recorded in the activity log")
+
+        await testRowDrags(m, local: local, remote: remote, server: a)
 
         print("9. Compare and sync")
         m.compareMode = false

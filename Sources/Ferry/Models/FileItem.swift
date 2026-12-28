@@ -95,13 +95,14 @@ enum FileIcons {
     }
 }
 
-/// Payload for dragging remote rows into the other pane.
-struct RemoteDragPayload: Codable {
-    var server: Server
+/// Payload for dragging rows into the other pane.
+struct RowDragPayload: Codable {
+    /// nil when the row is from a pane showing this Mac.
+    var server: Server?
     var items: [Item]
     struct Item: Codable { var path: String; var name: String; var isDirectory: Bool; var size: Int64; var modified: Date? }
 }
 
 extension UTType {
-    static let ferryRemoteItems = UTType(exportedAs: "com.didit.ferry.remote-items", conformingTo: .data)
+    static let ferryRows = UTType(exportedAs: "com.didit.ferry.remote-items", conformingTo: .data)
 }

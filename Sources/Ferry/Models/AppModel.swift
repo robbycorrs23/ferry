@@ -227,21 +227,37 @@ final class AppModel {
 
     private func askConflicts(_ names: [String]) -> ConflictChoice {
         guard !names.isEmpty else { return .replace }
-        let a = NSAlert()
-        a.messageText = names.count == 1 ? "“\(names[0])” already exists here." : "\(names.count) items already exist here."
-        a.informativeText = (names.count > 1 ? names.prefix(6).joined(separator: ", ") + (names.count > 6 ? "…" : "") + "\n\n" : "")
-            + "Replacing a folder merges into it and overwrites files with the same name."
-        a.addButton(withTitle: "Replace")
-        a.addButton(withTitle: "Skip Existing")
-        a.addButton(withTitle: "Cancel")
-        let choice: ConflictChoice
-        switch a.runModal() {
-        case .alertFirstButtonReturn: choice = .replace
-        case .alertSecondButtonReturn: choice = .skip
-        default: choice = .cancel
+        let summary = "\(plural(names.count, "name")) already exist (\(names.prefix(5).joined(separator: ", "))\(names.count > 5 ? " …" : ""))"
+        // Finder is still the active app right after a drop from it.
+        NSApp.activate(ignoringOtherApps: true)
+        for _ in 0..<3 {
+            let a = NSAlert()
+            a.messageText = names.count == 1 ? "“\(names[0])” already exists here." : "\(names.count) items already exist here."
+            a.informativeText = (names.count > 1 ? names.prefix(6).joined(separator: ", ") + (names.count > 6 ? "…" : "") + "\n\n" : "")
+                + "Replacing a folder merges into it and overwrites files with the same name."
+            a.addButton(withTitle: "Replace")
+            a.addButton(withTitle: "Skip Existing")
+            a.addButton(withTitle: "Cancel")
+            let opened = Date()
+            let response = a.runModal()
+            let elapsed = Date().timeIntervalSince(opened)
+            let choice: ConflictChoice?
+            switch response {
+            case .alertFirstButtonReturn: choice = .replace
+            case .alertSecondButtonReturn: choice = .skip
+            // Nobody cancels this fast: macOS closed the alert, so it isn't an answer.
+            case .alertThirdButtonReturn where elapsed >= 0.15: choice = .cancel
+            default: choice = nil
+            }
+            if let choice {
+                flog.info("transfer", "\(summary); chose \(choice)")
+                return choice
+            }
+            flog.warn("transfer", "\(summary); the prompt closed by itself after \(Int(elapsed * 1000)) ms (response \(response.rawValue))")
         }
-        flog.info("transfer", "\(plural(names.count, "name")) already exist (\(names.prefix(5).joined(separator: ", "))\(names.count > 5 ? " …" : "")); chose \(choice)")
-        return choice
+        toast("Nothing was copied: macOS kept closing the Replace/Skip prompt. Try again, or select the files and press ⇧⌘C.",
+              systemImage: "exclamationmark.triangle.fill", isError: true)
+        return .cancel
     }
 
     /// Returns the items to transfer after asking about name clashes, or nil if cancelled.
@@ -500,19 +516,19 @@ final class AppModel {
         let uniqueTypes = Array(Set(typeSets)).sorted().prefix(4).map { "[\($0)]" }.joined(separator: " ")
         flog.info("drop", "Drop on \(dst.logName): \(plural(providers.count, "item")); types: \(uniqueTypes)")
 
-        let remoteProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.ferryRemoteItems.identifier) }
-        if !remoteProviders.isEmpty {
+        let rowProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.ferryRows.identifier) }
+        if !rowProviders.isEmpty {
             // Each dragged row arrives as its own provider; gather them into one transfer.
             let group = DispatchGroup()
             let lock = NSLock()
-            var payloads: [RemoteDragPayload] = []
+            var payloads: [RowDragPayload] = []
             var problems: [String] = []
-            for p in remoteProviders {
+            for p in rowProviders {
                 group.enter()
-                _ = p.loadDataRepresentation(for: .ferryRemoteItems) { data, error in
+                _ = p.loadDataRepresentation(for: .ferryRows) { data, error in
                     do {
                         guard let data else { throw error ?? CocoaError(.fileReadUnknown) }
-                        let payload = try JSONDecoder().decode(RemoteDragPayload.self, from: data)
+                        let payload = try JSONDecoder().decode(RowDragPayload.self, from: data)
                         lock.withLock { payloads.append(payload) }
                     } catch {
                         lock.withLock { problems.append(error.localizedDescription) }
@@ -522,14 +538,19 @@ final class AppModel {
             }
             group.notify(queue: .main) {
                 for p in problems { flog.error("drop", "Couldn't read a dragged Ferry row: \(p)") }
-                guard let server = payloads.first?.server else {
+                guard let first = payloads.first else {
                     self.dropFailed("Couldn't read the dragged items", detail: problems.first)
                     return
                 }
+                guard let server = first.server else {
+                    let paths = payloads.filter { $0.server == nil }.flatMap(\.items).map(\.path)
+                    self.dropLocalFiles(paths.map { URL(fileURLWithPath: $0) }, problems: problems, on: dst)
+                    return
+                }
                 var seen = Set<String>()
-                let fromOtherServers = payloads.filter { $0.server.id != server.id }.count
+                let fromOtherServers = payloads.filter { $0.server?.id != server.id }.count
                 if fromOtherServers > 0 { flog.warn("drop", "Ignored \(plural(fromOtherServers, "row")) from a different server than \(server.name)") }
-                let items = payloads.filter { $0.server.id == server.id }.flatMap(\.items)
+                let items = payloads.filter { $0.server?.id == server.id }.flatMap(\.items)
                     .filter { seen.insert($0.path).inserted }
                     .map { FileItem(name: $0.name, path: $0.path, isDirectory: $0.isDirectory, isSymlink: false,
                                     size: $0.size, modified: $0.modified, permissions: nil, owner: nil) }
@@ -538,7 +559,7 @@ final class AppModel {
                     self.dropIgnoredSameFolder(dst)
                     return
                 }
-                self.transfer(items, from: .remote(server), to: dst)
+                self.afterDrop { self.transfer(items, from: .remote(server), to: dst) }
             }
             return true
         }
@@ -561,37 +582,54 @@ final class AppModel {
             group.enter()
             _ = p.loadObject(ofClass: URL.self) { url, error in
                 lock.withLock {
-                    if let url { urls.append(url) } else { problems.append(error?.localizedDescription ?? "no file URL") }
+                    // A URL with no path would otherwise turn into a nameless "isn't readable".
+                    if let url, !url.path.isEmpty { urls.append(url) } else { problems.append(error?.localizedDescription ?? "macOS didn't pass along its location") }
                 }
                 group.leave()
             }
         }
         group.notify(queue: .main) {
             for p in problems { flog.error("drop", "Couldn't read a dropped file: \(p)") }
-            var items: [FileItem] = []
-            for url in urls {
-                if let item = FileItem.local(at: url.path, name: url.lastPathComponent) {
-                    items.append(item)
-                } else {
-                    flog.error("drop", "Dropped file isn't readable: \(url.path) (\(String(cString: strerror(errno))))")
-                    problems.append("\(url.lastPathComponent) isn't readable")
-                }
-            }
-            flog.info("drop", "Files: \(items.map(\.path).prefix(10).joined(separator: ", "))\(items.count > 10 ? " …" : "")")
-            guard !items.isEmpty else {
-                self.dropFailed("Couldn't read the dropped files", detail: problems.first)
-                return
-            }
-            if !problems.isEmpty {
-                self.toast("\(plural(problems.count, "item")) couldn't be read and were skipped", systemImage: "exclamationmark.triangle.fill", isError: true)
-            }
-            if dst.location.isLocal && items.allSatisfy({ SFTPConnection.parent(of: $0.path) == dst.path }) {
-                self.dropIgnoredSameFolder(dst)
-                return
-            }
-            self.transfer(items, from: .local, to: dst)
+            self.dropLocalFiles(urls, problems: problems, on: dst)
         }
         return true
+    }
+
+    private func dropLocalFiles(_ urls: [URL], problems: [String], on dst: PaneModel) {
+        var problems = problems
+        var items: [FileItem] = []
+        for url in urls {
+            if let item = FileItem.local(at: url.path, name: url.lastPathComponent) {
+                items.append(item)
+            } else {
+                flog.error("drop", "Dropped file isn't readable: \(url.path) (\(String(cString: strerror(errno))))")
+                problems.append("\(url.lastPathComponent) isn't readable")
+            }
+        }
+        flog.info("drop", "Files: \(items.map(\.path).prefix(10).joined(separator: ", "))\(items.count > 10 ? " …" : "")")
+        guard !items.isEmpty else {
+            if urls.isEmpty {
+                dropFailed("Couldn't tell which file was dropped. Select it in Ferry and press ⇧⌘C to copy it to the other pane", detail: nil)
+            } else {
+                dropFailed("Couldn't read the dropped files", detail: problems.last)
+            }
+            return
+        }
+        if !problems.isEmpty {
+            toast("\(plural(problems.count, "item")) couldn't be read and were skipped", systemImage: "exclamationmark.triangle.fill", isError: true)
+        }
+        if dst.location.isLocal && items.allSatisfy({ SFTPConnection.parent(of: $0.path) == dst.path }) {
+            dropIgnoredSameFolder(dst)
+            return
+        }
+        afterDrop { self.transfer(items, from: .local, to: dst) }
+    }
+
+    /// Runs `work` once macOS has finished with the drag. A transfer may ask about name clashes, and an alert
+    /// opened while the drop is still being wrapped up can be closed again before anyone sees it.
+    private func afterDrop(_ work: @escaping @MainActor () -> Void) {
+        let t = Timer(timeInterval: 0.15, repeats: false) { _ in MainActor.assumeIsolated(work) }
+        RunLoop.main.add(t, forMode: .default) // not .common: that would fire during drag tracking
     }
 
     private func dropFailed(_ message: String, detail: String?) {

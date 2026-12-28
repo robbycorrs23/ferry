@@ -54,7 +54,7 @@ struct PaneView: View {
                     .allowsHitTesting(false)
             }
         }
-        .onDrop(of: [.ferryRemoteItems, .fileURL], isTargeted: $dropTargeted) { providers in
+        .onDrop(of: [.ferryRows, .fileURL], isTargeted: $dropTargeted) { providers in
             model.activeSide = pane.side
             return model.handleDrop(providers, on: pane)
         }
@@ -338,6 +338,17 @@ struct PaneView: View {
         return model.edits.sessions["\(s.id)|\(item.path)"] != nil
     }
 
+    private func registerRow(_ item: FileItem, server: Server?, on p: NSItemProvider) {
+        let payload = RowDragPayload(server: server, items: [
+            .init(path: item.path, name: item.name, isDirectory: item.isDirectory, size: item.size, modified: item.modified),
+        ])
+        let data = (try? JSONEncoder().encode(payload)) ?? Data()
+        p.registerDataRepresentation(forTypeIdentifier: UTType.ferryRows.identifier, visibility: .ownProcess) { done in
+            done(data, nil)
+            return nil
+        }
+    }
+
     private func dragProvider(for item: FileItem) -> NSItemProvider {
         flog.info("drag", "Drag started: \(item.path) from \(pane.logName)")
         switch pane.location {
@@ -346,17 +357,13 @@ struct PaneView: View {
                 flog.error("drag", "Can't drag \(item.path): macOS couldn't make a drag item for it")
                 return NSItemProvider()
             }
+            // Table hands the pasteboard an empty file URL (seen on macOS 27), so carry the path ourselves
+            // for drops on the other pane.
+            registerRow(item, server: nil, on: p)
             return p
         case let .remote(server):
-            let payload = RemoteDragPayload(server: server, items: [
-                .init(path: item.path, name: item.name, isDirectory: item.isDirectory, size: item.size, modified: item.modified),
-            ])
             let p = NSItemProvider()
-            let data = (try? JSONEncoder().encode(payload)) ?? Data()
-            p.registerDataRepresentation(forTypeIdentifier: UTType.ferryRemoteItems.identifier, visibility: .ownProcess) { done in
-                done(data, nil)
-                return nil
-            }
+            registerRow(item, server: server, on: p)
             // Lets the row be dropped on Finder or the Desktop: the file is downloaded on drop.
             let type: UTType = item.isDirectory ? .folder
                 : (UTType(filenameExtension: (item.name as NSString).pathExtension) ?? .data)
